@@ -115,3 +115,51 @@ test('leap-day chat is accepted', async () => {
   assert.equal(a.elements['error-banner'].style.display, 'none');
   assert.equal(a.context.window.roamStartDate.toISOString(), '2024-02-29T13:32:07.000Z');
 });
+
+// Unmatched chat-like lines must not silently shorten the participant/time window.
+for (const [label, line] of [
+  ['missing closing bracket', '[ 2024.03.15 14:32:07 Synthetic Other > hello'],
+  ['missing opening space', '[2024.03.15 14:32:07 ] Synthetic Other > hello'],
+  ['missing closing space', '[ 2024.03.15 14:32:07] Synthetic Other > hello'],
+  ['missing sender separator', '[ 2024.03.15 14:32:07 ] Synthetic Other hello'],
+  ['missing sender', '[ 2024.03.15 14:32:07 ] > hello'],
+  ['unsupported sender characters', '[ 2024.03.15 14:32:07 ] Synthetic_Other > hello'],
+  ['wrong date separator', '[ 2024-03-15 14:32:07 Synthetic Other > hello'],
+  ['broken timestamp and sender', '[ nonsense ] Synthetic_Other > hello'],
+]) {
+  test(label + ' rejects mixed input and allows corrected retry', async () => {
+    const a = app(valid + '\n' + line);
+    a.elements['fetch-progress'].style.display = 'block';
+    await run(a);
+    recovered(a);
+    assert.equal(a.elements['error-banner'].style.display, 'block');
+    assert.match(a.elements['error-banner'].textContent, /Invalid chat.*line 2/);
+    assert.deepEqual(a.calls, []);
+    assert.equal(a.context.window.roamStartDate, undefined);
+    assert.equal(a.context.window.roamEndDate, undefined);
+    a.elements.names.value = valid + '\n[ 2024.03.15 16:32:07 ] Synthetic Other > hello';
+    await run(a);
+    recovered(a);
+    assert.equal(a.elements['error-banner'].style.display, 'none');
+    assert.deepEqual(a.calls, [['Synthetic Pilot', 'Synthetic Other'], 'kills', 'full', 'names']);
+    assert.equal(a.context.window.roamEndDate.toISOString(), '2024-03-15T17:32:07.000Z');
+  });
+}
+test('unrelated lines remain ignored alongside chat and extra pilot names', async () => {
+  const a = app([
+    '[note] This is a pasted heading.',
+    'Ordinary unrelated text: fleet notes > route',
+    '[2024 planning notes]',
+    '',
+    valid,
+    'Another Pilot',
+    '[route] Jita -> Amarr',
+    '[ 2024.03.15 15:32:07 ] Synthetic Other > message contains [brackets] > text',
+  ].join('\n'));
+  await run(a);
+  recovered(a);
+  assert.equal(a.elements['error-banner'].style.display, 'none');
+  assert.deepEqual(a.calls, [['Synthetic Pilot', 'Another Pilot', 'Synthetic Other'], 'kills', 'full', 'names']);
+  assert.equal(a.context.window.roamStartDate.toISOString(), '2024-03-15T13:32:07.000Z');
+  assert.equal(a.context.window.roamEndDate.toISOString(), '2024-03-15T16:32:07.000Z');
+});

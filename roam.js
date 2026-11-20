@@ -216,6 +216,9 @@ async function get_roam() {
     window.roamEndDate     = undefined;
 
     const charNameRegex1 = /^\[ (.*?) \] ([ a-zA-Z0-9-']{3,37}) > /;
+    // Only flag unmatched lines with a bracketed date prefix or a
+    // bracket/sender/message shape. Unrelated pasted text remains ignored.
+    const chatLikeRegex = /^\[\s*(?:\d{4}[.-]\d{1,2}[.-]\d{1,2}\b|[^\]]*\]\s*[^>]*\s>)/;
     const charNameRegex2 = /^\s*([ a-zA-Z0-9-']{3,37})\s*$/;
 
     let startDate;
@@ -238,6 +241,9 @@ async function get_roam() {
         }
         if (startDate === undefined || date < startDate) startDate = date;
         if (endDate   === undefined || date > endDate)   endDate   = date;
+      } else if (chatLikeRegex.test(line)) {
+        throw new Error("Invalid chat format on line " + (i + 1) +
+          ". Expected [ YYYY.MM.DD HH:MM:SS ] Pilot Name > message.");
       } else if ((match = charNameRegex2.exec(line)) !== null) {
         name = match[1].trim();
       }
