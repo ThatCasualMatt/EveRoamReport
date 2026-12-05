@@ -1,5 +1,4 @@
 // TODO:
-//  - Input validation.
 //  - Abuse prevention and rate limiting (may require backend/caching).
 //  - Custom output formatting:
 //      - Custom number formatting for isk values.
@@ -194,89 +193,109 @@ function mark_missing_type(id, isCharacter) {
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-function get_roam() {
+async function get_roam() {
   hide_error();
 
   const loader   = document.getElementsByClassName("loader")[0];
   loader.style.display = "inherit";
 
-  const elem     = document.getElementsByName("names")[0];
-  const nameList = elem.value.split("\n");
+  try {
+    const elem     = document.getElementsByName("names")[0];
+    const nameList = elem.value.split("\n");
 
-  window.finalNames      = [];
-  window.killIDs         = [];
-  window.unsortedKills   = [];
-  window.friendlies      = new Set();
-  window.characters      = {};
-  window.knownTypes      = {};   // reset so stale ship/system names don't persist across runs
-  window.knownKillData   = {};   // reset so pagination state doesn't carry over
-  window.partialKillData = {};
-  window.unknownTypes    = [];
+    window.finalNames      = [];
+    window.killIDs         = [];
+    window.unsortedKills   = [];
+    window.friendlies      = new Set();
+    window.characters      = {};
+    window.knownTypes      = {};   // reset so stale ship/system names don't persist across runs
+    window.knownKillData   = {};   // reset so pagination state doesn't carry over
+    window.partialKillData = {};
+    window.unknownTypes    = [];
+    window.roamStartDate   = undefined;
+    window.roamEndDate     = undefined;
 
-  const charNameRegex1 = /\[ ([\d\. :]+) \] ([ a-zA-Z0-9-']{3,37}) > /;
-  const charNameRegex2 = /^\s*([ a-zA-Z0-9-']{3,37})\s*$/;
+    const charNameRegex1 = /^\[ (.*?) \] ([ a-zA-Z0-9-']{3,37}) > /;
+    // Only flag unmatched lines with a bracketed date prefix or a
+    // bracket/sender/message shape. Unrelated pasted text remains ignored.
+    const chatLikeRegex = /^\[\s*(?:\d{4}[.-]\d{1,2}[.-]\d{1,2}\b|[^\]]*\]\s*[^>]*\s>)/;
+    const charNameRegex2 = /^\s*([ a-zA-Z0-9-']{3,37})\s*$/;
 
-  let startDate;
-  let endDate;
+    let startDate;
+    let endDate;
 
-  for (let i = 0; i < nameList.length; ++i) {
-    const line = nameList[i].trim();
-    let name;
-    let match;
+    for (let i = 0; i < nameList.length; ++i) {
+      const line = nameList[i].trim();
+      let name;
+      let match;
 
-    if ((match = charNameRegex1.exec(line)) !== null) {
-      name = match[2].trim();
-      const date = get_date(match[1] + " GMT");
-      if (startDate === undefined || date < startDate) startDate = date;
-      if (endDate   === undefined || date > endDate)   endDate   = date;
-    } else if ((match = charNameRegex2.exec(line)) !== null) {
-      name = match[1].trim();
+      if ((match = charNameRegex1.exec(line)) !== null) {
+        name = match[2].trim();
+        // Parse EVE chat timestamps as UTC and reject calendar rollover.
+        const timestamp = match[1].replace(/\./g, "-").replace(" ", "T") + "Z";
+        const date = new Date(timestamp);
+        if (!/^\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2}$/.test(match[1]) ||
+            !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) + "Z" !== timestamp) {
+          throw new Error("Invalid timestamp on line " + (i + 1) +
+            ". Expected [ YYYY.MM.DD HH:MM:SS ] Pilot Name > message.");
+        }
+        if (startDate === undefined || date < startDate) startDate = date;
+        if (endDate   === undefined || date > endDate)   endDate   = date;
+      } else if (chatLikeRegex.test(line)) {
+        throw new Error("Invalid chat format on line " + (i + 1) +
+          ". Expected [ YYYY.MM.DD HH:MM:SS ] Pilot Name > message.");
+      } else if ((match = charNameRegex2.exec(line)) !== null) {
+        name = match[1].trim();
+      }
+
+      if (name && name !== "EVE System" && window.finalNames.indexOf(name) === -1) {
+        window.finalNames.push(name);
+      }
     }
 
-    if (name && name !== "EVE System" && window.finalNames.indexOf(name) === -1) {
-      window.finalNames.push(name);
+    if (!startDate || !endDate) {
+      throw new Error("Paste a fleet chat log with timestamps: [ YYYY.MM.DD HH:MM:SS ] Pilot Name > message. Names alone do not provide a roam time window.");
     }
+    if (window.finalNames.length === 0) {
+      throw new Error("No pilot names found in the timestamped fleet chat log.");
+    }
+
+    const now       = get_date(Date.now());
+    const threshold = new Date(now.getTime() - 60 * 60000);
+
+    if (endDate > threshold) {
+      const diff   = endDate - threshold;
+      const result = window.confirm(
+        `WARNING! It can take up to 60 minutes to ensure zkill gets all the kills. ` +
+        `We recommend you wait another ${Math.ceil(diff / 60000)} minutes before using this tool.\n\n` +
+        `Are you sure you wish to continue?`
+      );
+      if (!result) {
+        return;
+      }
+    }
+
+    // Store Date objects for client-side kill window filtering
+    window.roamStartDate = new Date(startDate.getTime() - 60 * 60 * 1000); // 1h buffer
+    window.roamEndDate   = new Date(endDate.getTime() + 60 * 60 * 1000); // 1h buffer
+
+    console.log("Players involved:", window.finalNames);
+
+    await request_ids_for_names(window.finalNames, true)
+      // #6 — Query per characterID; avoids fetching entire corp/alliance history.
+      //       Affiliation fetch removed — corp/alliance grouping no longer used,
+      //       so fetching affiliations was pure wasted API calls, especially for
+      //       NPSI fleets with many different corps represented.
+      .then(() => request_all_kills_by_character([...window.friendlies]))
+      .then(() => request_full_kill_data(window.partialKillData))
+      .then(() => request_names_for_ids(window.unknownTypes))
+      .then(() => process_kills());
+  } catch (error) {
+    show_error("Something went wrong: " + error.message);
+  } finally {
+    loader.style.display = "none";
+    update_progress(0, 0);
   }
-
-  const now       = get_date(Date.now());
-  const threshold = new Date(now.getTime() - 60 * 60000);
-
-  if (endDate > threshold) {
-    const diff   = endDate - threshold;
-    const result = window.confirm(
-      `WARNING! It can take up to 60 minutes to ensure zkill gets all the kills. ` +
-      `We recommend you wait another ${Math.ceil(diff / 60000)} minutes before using this tool.\n\n` +
-      `Are you sure you wish to continue?`
-    );
-    if (!result) {
-      loader.style.display = "none";
-      return;
-    }
-  }
-
-  endDate.setHours(endDate.getHours() + 1);
-
-  // Store Date objects for client-side kill window filtering
-  window.roamStartDate = new Date(startDate.getTime() - 60 * 60 * 1000); // 1h buffer
-  window.roamEndDate   = endDate;
-
-  console.log("Players involved:", window.finalNames);
-
-  request_ids_for_names(window.finalNames, true)
-    // #6 — Query per characterID; avoids fetching entire corp/alliance history.
-    //       Affiliation fetch removed — corp/alliance grouping no longer used,
-    //       so fetching affiliations was pure wasted API calls, especially for
-    //       NPSI fleets with many different corps represented.
-    .then(() => request_all_kills_by_character([...window.friendlies]))
-    .then(() => request_full_kill_data(window.partialKillData))
-    .then(() => request_names_for_ids(window.unknownTypes))
-    .then(() => process_kills())
-    .catch((error) => {
-      // #4 — Show error in UI
-      show_error("Something went wrong: " + error.message);
-      loader.style.display = "none";
-      update_progress(0, 0);
-    });
 }
 
 // ---------------------------------------------------------------------------
